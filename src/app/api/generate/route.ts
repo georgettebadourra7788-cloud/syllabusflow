@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { generateObject } from "ai";
+import { generateObject, APICallError } from "ai";
 import { google } from "@ai-sdk/google";
 import { generateRequestSchema, syllabusSchema, type CourseType } from "@/lib/schemas/syllabus";
 import { normalizeSyllabus } from "@/lib/syllabus-normalize";
@@ -19,7 +19,31 @@ const MODEL_CANDIDATES = ["gemini-flash-latest", "gemini-flash-lite-latest"] as 
 // generateObject has no built-in per-call timeout, so a single slow/hung
 // model call can silently eat the entire route's 60s budget and starve the
 // fallback candidates. Bound each attempt explicitly instead.
-const PER_MODEL_TIMEOUT_MS = 25_000;
+const PER_ATTEMPT_TIMEOUT_MS = 20_000;
+
+// Google's shared "flash" aliases occasionally return a transient
+// overloaded/high-demand error (a 5xx/429 the AI SDK marks isRetryable) that
+// usually clears within seconds — worth one quick retry before moving on to
+// the next model candidate, rather than failing the whole request outright.
+const RETRY_BACKOFF_MS = 1_500;
+
+// Keeps total time spent across every model/retry attempt well under
+// Vercel's 60s maxDuration, leaving headroom for auth verification, the
+// Firestore usage transaction, and response serialization — all of which
+// happen outside this budget but still count against the real deadline.
+const OVERALL_BUDGET_MS = 50_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Only Google's own "this is temporary, retry" signal is worth spending
+// budget on — a schema validation failure or a malformed request will just
+// fail the same way again, so retrying it only burns time we could spend on
+// the next model candidate instead.
+function isRetryableError(error: unknown): boolean {
+  return APICallError.isInstance(error) && error.isRetryable;
+}
 
 class LimitError extends Error {
   constructor(
@@ -174,6 +198,7 @@ ${COURSE_TYPE_INSTRUCTIONS[courseType]}`;
 }
 
 export async function POST(request: Request) {
+  const requestStartedAt = Date.now();
   const body = await request.json().catch(() => null);
   const parsed = generateRequestSchema.safeParse(body);
 
@@ -203,30 +228,62 @@ export async function POST(request: Request) {
   const prompt = buildPrompt(topic, weeks, skillLevel, courseType);
 
   const attempts: string[] = [];
+  let allFailuresRetryable = true;
 
-  for (const modelId of MODEL_CANDIDATES) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), PER_MODEL_TIMEOUT_MS);
+  modelLoop: for (const modelId of MODEL_CANDIDATES) {
+    // Attempt 1 is the first try on this model; attempt 2 is the one quick
+    // retry, taken only if attempt 1 failed with a retryable (high-demand)
+    // error and there's still budget left.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const remainingMs = OVERALL_BUDGET_MS - (Date.now() - requestStartedAt);
+      if (remainingMs < 5_000) break modelLoop;
 
-    try {
-      const { object } = await generateObject({
-        model: google(modelId),
-        schema: syllabusSchema,
-        prompt,
-        maxRetries: 0,
-        abortSignal: controller.signal,
-      });
+      if (attempt === 2) await sleep(RETRY_BACKOFF_MS);
 
-      return NextResponse.json(normalizeSyllabus(object));
-    } catch (error) {
-      const timedOut = controller.signal.aborted;
-      console.error(`Syllabus generation failed with ${modelId}${timedOut ? " (timed out)" : ""}`, error);
-      attempts.push(`${modelId}${timedOut ? " (timed out)" : ""}: ${String(error)}`);
-    } finally {
-      clearTimeout(timeoutId);
+      const controller = new AbortController();
+      const timeoutMs = Math.min(PER_ATTEMPT_TIMEOUT_MS, remainingMs);
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      const label = `${modelId}${attempt === 2 ? " (retry)" : ""}`;
+
+      try {
+        const { object } = await generateObject({
+          model: google(modelId),
+          schema: syllabusSchema,
+          prompt,
+          maxRetries: 0,
+          abortSignal: controller.signal,
+        });
+
+        return NextResponse.json(normalizeSyllabus(object));
+      } catch (error) {
+        const timedOut = controller.signal.aborted;
+        const retryable = isRetryableError(error);
+        if (!retryable) allFailuresRetryable = false;
+
+        console.error(`Syllabus generation failed with ${label}${timedOut ? " (timed out)" : ""}`, error);
+        attempts.push(`${label}${timedOut ? " (timed out)" : ""}: ${String(error)}`);
+
+        // A timeout or a non-retryable error (bad request, schema mismatch,
+        // auth) will just fail the same way again — move straight to the
+        // next model instead of spending the retry on this one.
+        if (timedOut || !retryable) break;
+      } finally {
+        clearTimeout(timeoutId);
+      }
     }
   }
 
   await refundGeneration(uid);
-  return Response.json({ error: attempts.join(" | ") }, { status: 500 });
+
+  // Logged in full server-side above (per attempt); the client only ever
+  // sees a clean, actionable message — never raw SDK error text.
+  if (attempts.length > 0) {
+    console.error("All syllabus generation attempts failed:", attempts.join(" | "));
+  }
+  const message =
+    attempts.length > 0 && allFailuresRetryable
+      ? "Our AI provider is experiencing high demand right now. Please try again in a few minutes."
+      : "Couldn't generate a syllabus. Please try again.";
+
+  return Response.json({ error: message }, { status: 500 });
 }
